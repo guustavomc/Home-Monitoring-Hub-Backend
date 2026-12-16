@@ -132,6 +132,80 @@ To change the dashboard: edit it in the Grafana UI and save, then **Export → E
 
 ---
 
+## Deploying to a Raspberry Pi
+
+Follow these steps to run the full stack (Mosquitto, PostgreSQL, Grafana, and the backend) 24/7 on a Raspberry Pi.
+
+### 1. Prepare the Raspberry Pi
+
+- **64-bit OS (`arm64`)**: `postgres:17` and `eclipse-temurin:21` require a 64-bit OS. Verify with `uname -m` — it should print `aarch64`.
+- **Static IP**: Assign a DHCP reservation for the Pi on your router (or set a static IP on the Pi) so its IP doesn't change after a reboot and break the ESP32 connections.
+- **Docker and Docker Compose**: Install Docker with the Compose plugin on the Pi, add your user to the `docker` group (log out and back in afterward), and enable Docker on boot so `restart: unless-stopped` brings the stack back up after a power outage:
+  ```bash
+  sudo usermod -aG docker $USER
+  sudo systemctl enable docker
+  ```
+- **Firewall (if enabled)**: If you run `ufw` or another firewall on the Pi, allow ports `1883` (MQTT), `3000` (Grafana), `8080` (REST API / health check), and optionally `5432` (PostgreSQL, only needed if you connect from your PC during development).
+
+### 2. Clone and configure
+
+1. **Clone the repository** on the Pi:
+   ```bash
+   git clone https://github.com/guustavomc/Home-Monitoring-Hub-Backend.git
+   cd Home-Monitoring-Hub-Backend
+   ```
+
+2. **Create and edit `.env`**:
+   ```bash
+   cp .env.example .env
+   nano .env
+   ```
+   Set `DB_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` to your chosen passwords (`DB_USERNAME` can stay `postgres`). Remember that PostgreSQL and Grafana only apply these passwords the **first** time their volumes are created.
+
+   > You do **not** need to edit `application.properties`, `mosquitto/config/mosquitto.conf`, or `grafana/provisioning/datasources/postgres.yml`. `docker-compose.yml` already wires the containers together using Docker's internal hostnames (`postgres`, `mosquitto`) and reads credentials from `.env`.
+
+### 3. Start the stack and verify
+
+```bash
+docker compose up -d --build
+```
+
+The first build compiles the Java app inside Docker on the Pi, so expect it to take several minutes. Once it finishes, check that all containers are running and the backend subscribed to Mosquitto:
+
+```bash
+docker compose ps
+docker compose logs -f backend
+```
+
+Look for `subscribed to home/sensors/+`, then test from another device on your network (replacing `<pi-ip>` with your Pi's IP):
+
+- **Health check**: `http://<pi-ip>:8080/actuator/health` — should return `200` with `"status": "UP"` (`db` and `mqtt` both `UP`).
+- **Grafana**: `http://<pi-ip>:3000` — log in as `admin` with `GRAFANA_ADMIN_PASSWORD` from `.env`.
+
+### 4. Update the ESP32 firmware
+
+In the [Home-Monitoring-Hub](https://github.com/guustavomc/Home-Monitoring-Hub) firmware repository, update `config.h` and reflash each ESP32:
+
+- Set `MQTT_BROKER` to the Raspberry Pi's static IP (e.g. `192.168.1.136`).
+- Make sure each board publishes to its own device topic `home/sensors/<deviceId>` (letters, digits, `-` and `_`, up to 64 characters — the old `home/sensors` topic is ignored).
+- Make sure each board has its own unique MQTT client ID (distinct from every other ESP32 and from the backend's `home-monitoring-backend`).
+
+See [MQTT Message Format](#mqtt-message-format) for full topic and payload rules. Once reflashed, readings should start appearing in `docker compose logs -f backend`, at `http://<pi-ip>:8080/api/readings/latest`, and on the Grafana dashboard.
+
+### 5. Updating the Pi later
+
+To deploy new backend changes:
+
+```bash
+cd Home-Monitoring-Hub-Backend
+git pull
+docker compose up -d --build backend
+```
+
+*(Optional)* If you previously collected readings on your development PC and want to keep them on the Pi, dump the database on the PC (`docker compose exec -T postgres pg_dump -U postgres -d home_monitoring > backup.sql`), copy `backup.sql` to the Pi, and restore it **before** starting the backend (so Flyway doesn't create the tables first): start only PostgreSQL (`docker compose up -d postgres`), run `docker compose exec -T postgres psql -U postgres -d home_monitoring < backup.sql`, and then run `docker compose up -d --build`.
+
+---
+
 ## Running the tests
 
 With Docker running, from `home-monitoring-hub/`:
