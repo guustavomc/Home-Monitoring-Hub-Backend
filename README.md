@@ -139,7 +139,11 @@ Follow these steps to run the full stack (Mosquitto, PostgreSQL, Grafana, and th
 ### 1. Prepare the Raspberry Pi
 
 - **64-bit OS (`arm64`)**: `postgres:17` and `eclipse-temurin:21` require a 64-bit OS. Verify with `uname -m` — it should print `aarch64`.
-- **Static IP**: Assign a DHCP reservation for the Pi on your router (or set a static IP on the Pi) so its IP doesn't change after a reboot and break the ESP32 connections.
+- **Static IP**: Find the Pi's local IP with:
+  ```bash
+  hostname -I
+  ```
+  Use the first LAN IPv4 address (e.g. `192.168.1.200`) — ignore Docker's `172.x.x.x` bridge addresses and any IPv6 address. Assign a DHCP reservation for it on your router (or set a static IP on the Pi) so it doesn't change after a reboot and break the ESP32 connections. You'll use this IP (`<pi-ip>`) to reach Grafana/the API and to set `MQTT_BROKER` on the ESP32s.
 - **Docker and Docker Compose**: Install Docker with the Compose plugin on the Pi, add your user to the `docker` group (log out and back in afterward), and enable Docker on boot so `restart: unless-stopped` brings the stack back up after a power outage:
   ```bash
   sudo usermod -aG docker $USER
