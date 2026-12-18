@@ -24,4 +24,11 @@ public interface ReadingRepository extends JpaRepository<Reading, Long> {
 
     @Query("SELECT DISTINCT r.deviceId FROM Reading r ORDER BY r.deviceId")
     List<String> findDeviceIds();
+
+    @Query(value = """
+            SELECT DISTINCT ON (device_id) *
+            FROM readings
+            ORDER BY device_id, timestamp DESC, id DESC
+            """, nativeQuery = true)
+    List<Reading> findLatestPerDevice();
 }

@@ -223,10 +223,12 @@ mvn verify
 | `ReadingMessageTest`           | Unit                           | JSON parsing: offset timestamps converted to UTC, `null` values, unknown fields |
 | `ReadingServiceTest`           | Unit (Mockito)                 | `limit` capping, 400 errors, which query runs (with and without `device`)       |
 | `ReadingControllerTest`        | Web slice (MockMvc)            | Status codes, JSON shape, 404 on `/latest`, `device` filter, `/devices`, invalid parameters |
+| `DeviceServiceTest`            | Unit (Mockito)                 | Status deduplication, device summary merging, status history `limit` validation |
+| `DeviceControllerTest`         | Web slice (MockMvc)            | `/api/devices`, `/api/devices/{deviceId}` (200/404), status history & bad `limit` |
 | `MqttHealthIndicatorTest`      | Unit (Mockito)                 | `mqtt` health is UP only while subscribed                                       |
-| `MqttIngestionIntegrationTest` | Integration (Testcontainers)   | Publishes over MQTT, checks the reading is saved with its device id and returned by the API |
-|                                |                                | Readings from two devices stay apart; invalid device ids and the old `home/sensors` topic are ignored |
-|                                |                                | `/actuator/health` is UP, with `db` and `mqtt` UP                               |
+| `MqttIngestionIntegrationTest` | Integration (Testcontainers)   | Publishes readings & status over MQTT, verifies persistence and API responses   |
+|                                |                                | Readings from two devices stay apart; invalid device ids, payloads, and `home/sensors` are ignored |
+|                                |                                | Retained status deduplication and `/actuator/health` (`db` and `mqtt` UP)       |
 | `MqttStartupWithoutBrokerTest` | Integration (Testcontainers)   | Starts with the broker down (`mqtt` DOWN), connects once it's up                |
 
 The unit and web tests don't need Docker. The integration test starts its own PostgreSQL and Mosquitto containers, so it doesn't touch the Docker Compose data. The first run is slower while the images download. A single `MQTT connection lost` warning at the end is expected: the Mosquitto container stops before the app shuts down.
@@ -249,17 +251,19 @@ spring.jpa.hibernate.ddl-auto=validate
 # MQTT Broker
 mqtt.broker.url=${MQTT_BROKER_URL:tcp://localhost:1883}
 mqtt.topic=${MQTT_TOPIC:home/sensors/+}
+mqtt.status-topic=${MQTT_STATUS_TOPIC:home/status/+}
 mqtt.client-id=${MQTT_CLIENT_ID:home-monitoring-backend}
 ```
 
-| Variable          | Example                                                 | Notes                                                              |
-|-------------------|---------------------------------------------------------|--------------------------------------------------------------------|
-| `DB_URL`          | `jdbc:postgresql://192.168.1.136:5432/home_monitoring` | IP of the machine running Docker Compose                           |
-| `DB_USERNAME`     | `postgres`                                              | Same as in `.env`                                                  |
-| `DB_PASSWORD`     | —                                                       | Same as in `.env`                                                  |
-| `MQTT_BROKER_URL` | `tcp://192.168.1.136:1883`                              | Same broker the firmware uses (`MQTT_BROKER` in its `config.h`)    |
-| `MQTT_TOPIC`      | `home/sensors/+`                                        | Wildcard subscription; the last topic level is the device id (see [MQTT Message Format](#mqtt-message-format)) |
-| `MQTT_CLIENT_ID`  | `home-monitoring-backend`                               | Must differ from every ESP32's client ID and from any other instance |
+| Variable            | Example                                                 | Notes                                                              |
+|---------------------|---------------------------------------------------------|--------------------------------------------------------------------|
+| `DB_URL`            | `jdbc:postgresql://192.168.1.136:5432/home_monitoring` | IP of the machine running Docker Compose                           |
+| `DB_USERNAME`       | `postgres`                                              | Same as in `.env`                                                  |
+| `DB_PASSWORD`       | —                                                       | Same as in `.env`                                                  |
+| `MQTT_BROKER_URL`   | `tcp://192.168.1.136:1883`                              | Same broker the firmware uses (`MQTT_BROKER` in its `config.h`)    |
+| `MQTT_TOPIC`        | `home/sensors/+`                                        | Wildcard subscription for sensor readings; `+` is the device id (see [MQTT Message Format](#mqtt-message-format)) |
+| `MQTT_STATUS_TOPIC` | `home/status/+`                                         | Wildcard subscription for `online` / `offline` status (MQTT Last Will); `+` is the device id |
+| `MQTT_CLIENT_ID`    | `home-monitoring-backend`                               | Must differ from every ESP32's client ID and from any other instance |
 
 The broker accepts anonymous connections, so no MQTT username or password is needed.
 
@@ -267,9 +271,9 @@ The broker accepts anonymous connections, so no MQTT username or password is nee
 
 The schema is created by [Flyway](https://flywaydb.org/) from the SQL files in `src/main/resources/db/migration/`. On startup Flyway runs any migration the database hasn't applied yet (tracked in the `flyway_schema_history` table), and Hibernate only checks that the entities match (`ddl-auto=validate`), so the app won't start if they don't.
 
-`V2__add_device_id.sql` added the `device_id` column and set it to `esp32-1` on readings saved before it, so older data shows up in Grafana and the API as device `esp32-1`.
+`V2__add_device_id.sql` added the `device_id` column and set it to `esp32-1` on readings saved before it, so older data shows up in Grafana and the API as device `esp32-1`. `V3__create_device_status.sql` added the `device_status_events` table for device connectivity transitions.
 
-To change the schema, add a new file named `V<next number>__<description>.sql`, e.g. `V3__create_device_status.sql`. Never edit a migration that has already run: Flyway stores a checksum of each one and refuses to start if it changes.
+To change the schema, add a new file named `V<next number>__<description>.sql`, e.g. `V4__create_alerts.sql`. Never edit a migration that has already run: Flyway stores a checksum of each one and refuses to start if it changes.
 
 > If your database was created before Flyway was added (by `ddl-auto=update`), Flyway refuses to start with "Found non-empty schema(s) without schema history table". Drop the old table so Flyway can recreate it (this deletes the saved readings):
 > ```bash
@@ -352,17 +356,29 @@ The payload is the same for every device:
 
 Any sensor value can be `null` when that sensor fails to read, so the numeric fields must be nullable (`Double`, not `double`).
 
+### Device status (MQTT Last Will)
+
+Each ESP32 publishes its connectivity state as a retained plain-text message to `home/status/<deviceId>` (configurable via `MQTT_STATUS_TOPIC`):
+
+- **`online`** — published (retained, QoS 1) immediately after the ESP32 connects to Mosquitto.
+- **`offline`** — configured as the ESP32's MQTT Last Will and Testament (retained, QoS 1), so Mosquitto publishes it automatically if the device disconnects unexpectedly.
+
+Matching is case-insensitive (`online` / `offline`). Consecutive duplicate statuses (such as retained messages re-delivered when the backend restarts) are ignored so the history table only stores actual transitions.
+
 ---
 
 ## REST API
 
-| Method | Endpoint                        | Description                                                  |
-|--------|---------------------------------|--------------------------------------------------------------|
-| GET    | `/api/readings`                 | Most recent readings, newest first (default 100, max 1000)   |
-| GET    | `/api/readings?limit=N`         | Last N readings (capped at 1000)                             |
-| GET    | `/api/readings?from=...&to=...` | Readings in a time range, newest first (`from`/`to` optional) |
-| GET    | `/api/readings/latest`          | Most recent reading, or 404 if there are none yet            |
-| GET    | `/api/readings/devices`         | Device ids that have sent readings, sorted                   |
+| Method | Endpoint                          | Description                                                            |
+|--------|-----------------------------------|------------------------------------------------------------------------|
+| GET    | `/api/readings`                   | Most recent readings, newest first (default 100, max 1000)             |
+| GET    | `/api/readings?limit=N`           | Last N readings (capped at 1000)                                       |
+| GET    | `/api/readings?from=...&to=...`   | Readings in a time range, newest first (`from`/`to` optional)          |
+| GET    | `/api/readings/latest`            | Most recent reading, or 404 if there are none yet                      |
+| GET    | `/api/readings/devices`           | Device ids that have sent readings, sorted                             |
+| GET    | `/api/devices`                    | All known devices with current status, `statusChangedAt`, and latest reading |
+| GET    | `/api/devices/{deviceId}`         | Summary for one device, or 404 if never seen                           |
+| GET    | `/api/devices/{deviceId}/status`  | Status transitions for a device, newest first (`limit` default 50, max 1000) |
 
 `/api/readings` and `/api/readings/latest` also take `device`, e.g. `/api/readings/latest?device=livingroom`, to return only that device's readings. Without it they include all devices. It can be combined with `limit`, `from` and `to`.
 
@@ -417,10 +433,12 @@ Timestamps are returned in UTC.
 - [x] Health check: `/actuator/health` with `db` and `mqtt` components; the app starts and retries when the broker is down
 - [x] Multiple ESP32s: one topic per device (`home/sensors/<deviceId>`), `device` filter and `/api/readings/devices` in the API, one line per device in Grafana
 - [x] Backend in Docker: a Dockerfile and a `backend` service in Docker Compose, so `docker compose up -d` starts the whole stack
+- [x] Move to the Raspberry Pi: running the stack 24/7 on the Pi with static IP and ESP32s connected
+- [x] Device status: subscribe to `home/status/<deviceId>` (`online` / `offline`, MQTT last will), store transitions, expose `/api/devices`, and show status in Grafana
 
 ### Next
-1. **Move to the Raspberry Pi**: run the stack 24/7 on the Pi instead of the development PC, so ingestion no longer depends on the PC being on or on its IP. Point the firmware's `MQTT_BROKER` at the Pi.
-2. **Device status**: subscribe to the firmware's `home/hub/status` (`online` / `offline`, MQTT last will), store status changes, and show them in Grafana.
+1. **Frontend prep**: aggregated time-bucketed readings endpoint (for 24h/7d charts) and configurable CORS for the dashboard app.
+2. **Frontend dashboard (`Home-Monitoring-Hub-Dashboard`)**: live device cards, historical charts, and status timeline.
 
 ### Later
 - **Read-only database user for Grafana** instead of the `postgres` superuser

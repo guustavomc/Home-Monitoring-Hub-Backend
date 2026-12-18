@@ -20,6 +20,7 @@ public class MqttHealthIndicator implements HealthIndicator {
         return builder
                 .withDetail("broker", subscriber.getBrokerUrl())
                 .withDetail("topic", subscriber.getTopic())
+                .withDetail("statusTopic", subscriber.getStatusTopic())
                 .build();
     }
 }
